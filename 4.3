@@ -1,0 +1,233 @@
+// app.js
+const express = require('express');
+const mongoose = require('mongoose');
+const { nanoid } = require('nanoid'); // lightweight unique id
+const app = express();
+app.use(express.json());
+
+// -----------------------
+// 1) Connect to MongoDB
+// -----------------------
+mongoose.connect('mongodb://127.0.0.1:27017/ticketing', {
+  useNewUrlParser: true,
+  useUnifiedTopology: true
+}).then(()=>console.log('✅ MongoDB connected')).catch(e=>console.error(e));
+
+// -----------------------
+// 2) Schemas & Models
+// -----------------------
+
+// Seat doc represents a seat for a particular show
+const seatSchema = new mongoose.Schema({
+  showId: { type: mongoose.Schema.Types.ObjectId, required: true, index: true },
+  seatNo: { type: String, required: true },                // e.g. A1
+  status: { type: String, enum: ['available','locked','booked'], default: 'available' },
+  lockToken: { type: String, default: null },              // token for verifying lock ownership
+  lockExpiresAt: { type: Date, default: null },            // lock expiry time
+  price: { type: Number, default: 0 }
+}, { timestamps: true });
+
+// Booking record once confirmed
+const bookingSchema = new mongoose.Schema({
+  showId: { type: mongoose.Schema.Types.ObjectId, required: true },
+  seats: [{ seatId: mongoose.Schema.Types.ObjectId, seatNo: String, price: Number }],
+  totalAmount: Number,
+  bookingRef: { type: String, unique: true },
+  createdAt: { type: Date, default: Date.now }
+});
+
+const Seat = mongoose.model('Seat', seatSchema);
+const Booking = mongoose.model('Booking', bookingSchema);
+
+// Simple Show model to create shows (for convenience)
+const showSchema = new mongoose.Schema({
+  name: String,
+  date: Date
+});
+const Show = mongoose.model('Show', showSchema);
+
+// -----------------------
+// 3) Utility: release expired locks job
+// -----------------------
+const LOCK_CLEANUP_INTERVAL_MS = 5 * 1000; // run every 5 seconds in demo
+setInterval(async () => {
+  try {
+    const now = new Date();
+    const expired = await Seat.updateMany(
+      { status: 'locked', lockExpiresAt: { $lte: now } },
+      { $set: { status: 'available', lockToken: null, lockExpiresAt: null } }
+    );
+    if (expired.modifiedCount > 0) {
+      console.log(`[cleanup] released ${expired.modifiedCount} expired locks`);
+    }
+  } catch (err) {
+    console.error('Lock cleanup error:', err);
+  }
+}, LOCK_CLEANUP_INTERVAL_MS);
+
+// -----------------------
+// 4) Routes
+// -----------------------
+
+// Create a show + seats (for demo) - POST /show/create
+// body: { name, date, layout: [{seatNo, price}, ...] }
+app.post('/show/create', async (req, res) => {
+  try {
+    const { name, date, layout } = req.body;
+    const show = await Show.create({ name, date });
+    // create seats
+    const seats = layout.map(s => ({ showId: show._id, seatNo: s.seatNo, price: s.price }));
+    await Seat.insertMany(seats);
+    res.json({ message: 'Show + seats created', showId: show._id });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'create failed' });
+  }
+});
+
+// Get seats for a show - GET /show/:id/seats
+app.get('/show/:id/seats', async (req, res) => {
+  const seats = await Seat.find({ showId: req.params.id }).select('-__v');
+  res.json(seats);
+});
+
+// Lock seats (attempt to lock multiple seats atomically-ish)
+// POST /show/:id/lock
+// body: { seatNos: ["A1","A2"], holdSeconds: 60 }
+// returns { success: true, lockToken } on success or { success:false, failedSeats: [...] }
+app.post('/show/:id/lock', async (req, res) => {
+  const showId = req.params.id;
+  const { seatNos, holdSeconds = 60 } = req.body;
+  if (!Array.isArray(seatNos) || seatNos.length === 0) {
+    return res.status(400).json({ error: 'seatNos required' });
+  }
+
+  const lockToken = nanoid(16);
+  const expiry = new Date(Date.now() + holdSeconds * 1000);
+  const lockedSeatIds = [];
+
+  try {
+    // Attempt to lock seats one by one with atomic update.
+    // If any seat fails to lock (not available), roll back previous locks.
+    for (const seatNo of seatNos) {
+      const result = await Seat.findOneAndUpdate(
+        { showId, seatNo, status: 'available' },              // only lock if available
+        { $set: { status: 'locked', lockToken, lockExpiresAt: expiry } },
+        { new: true }
+      );
+      if (!result) {
+        // failed to lock this seat - rollback previous
+        if (lockedSeatIds.length > 0) {
+          await Seat.updateMany(
+            { _id: { $in: lockedSeatIds }, lockToken },
+            { $set: { status: 'available', lockToken: null, lockExpiresAt: null } }
+          );
+        }
+        return res.status(409).json({ success: false, message: `Seat ${seatNo} not available`, failedSeat: seatNo });
+      }
+      lockedSeatIds.push(result._id);
+    }
+
+    // all seats locked
+    return res.json({ success: true, lockToken, expiresAt: expiry.toISOString(), seats: seatNos });
+  } catch (err) {
+    console.error(err);
+    // rollback in case of unexpected error
+    if (lockedSeatIds.length > 0) {
+      await Seat.updateMany(
+        { _id: { $in: lockedSeatIds } },
+        { $set: { status: 'available', lockToken: null, lockExpiresAt: null } }
+      );
+    }
+    res.status(500).json({ success: false, error: 'locking failed' });
+  }
+});
+
+// Confirm booking
+// POST /booking/confirm
+// body: { showId, seatNos: ["A1","A2"], lockToken }
+// Only seats locked with this token and unexpired will be booked.
+app.post('/booking/confirm', async (req, res) => {
+  const { showId, seatNos, lockToken } = req.body;
+  if (!showId || !Array.isArray(seatNos) || seatNos.length === 0 || !lockToken) {
+    return res.status(400).json({ error: 'showId, seatNos and lockToken required' });
+  }
+
+  const now = new Date();
+  // find seats that match showId, seatNos, status locked, token matches and not expired
+  const seats = await Seat.find({
+    showId,
+    seatNo: { $in: seatNos },
+    status: 'locked',
+    lockToken,
+    lockExpiresAt: { $gt: now }
+  });
+
+  if (seats.length !== seatNos.length) {
+    return res.status(409).json({ success: false, message: 'One or more seats are not locked by this token or lock expired', lockedCount: seats.length });
+  }
+
+  // At this point we can safely book seats. We'll update seat documents and create a booking record.
+  const session = await mongoose.startSession();
+  try {
+    session.startTransaction();
+
+    // mark seats as booked
+    const seatIds = seats.map(s => s._id);
+    await Seat.updateMany(
+      { _id: { $in: seatIds }, status: 'locked', lockToken },
+      { $set: { status: 'booked', lockToken: null, lockExpiresAt: null } },
+      { session }
+    );
+
+    // create booking record
+    const bookingSeats = seats.map(s => ({ seatId: s._id, seatNo: s.seatNo, price: s.price }));
+    const totalAmount = bookingSeats.reduce((acc, s) => acc + (s.price || 0), 0);
+    const bookingRef = 'BK-' + nanoid(8);
+
+    const booking = await Booking.create([{
+      showId,
+      seats: bookingSeats,
+      totalAmount,
+      bookingRef
+    }], { session });
+
+    await session.commitTransaction();
+    session.endSession();
+
+    res.json({ success: true, bookingRef, booking: booking[0] });
+  } catch (err) {
+    await session.abortTransaction();
+    session.endSession();
+    console.error('confirm booking err', err);
+    res.status(500).json({ success: false, error: 'booking failed' });
+  }
+});
+
+// Cancel lock manually (release seats)
+// POST /show/:id/unlock
+// body: { seatNos: [...], lockToken }
+app.post('/show/:id/unlock', async (req, res) => {
+  const showId = req.params.id;
+  const { seatNos, lockToken } = req.body;
+  if (!Array.isArray(seatNos) || !lockToken) return res.status(400).json({ error: 'seatNos & lockToken required' });
+
+  const result = await Seat.updateMany(
+    { showId, seatNo: { $in: seatNos }, status: 'locked', lockToken },
+    { $set: { status: 'available', lockToken: null, lockExpiresAt: null } }
+  );
+  res.json({ success: true, releasedCount: result.modifiedCount });
+});
+
+// Get booking by ref
+app.get('/booking/:ref', async (req, res) => {
+  const booking = await Booking.findOne({ bookingRef: req.params.ref });
+  if (!booking) return res.status(404).json({ error: 'Not found' });
+  res.json(booking);
+});
+
+// -----------------------
+// 5) Start server
+// -----------------------
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => console.log(`🚀 Server running on http://localhost:${PORT}`));
